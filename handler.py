@@ -298,7 +298,7 @@ def _generate_impl(
     cache_gen_kwargs = {
         "min_len": 2,
         "max_len": 4096,
-        "inference_timesteps": 15,
+        "inference_timesteps": 10,
         "cfg_value": float(cfg_value_input or 2.0),
         "retry_badcase": True,
         "retry_badcase_max_times": 3,
