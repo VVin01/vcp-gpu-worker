@@ -1,0 +1,8 @@
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0
+torchaudio==2.11.0
+voxcpm @ git+https://github.com/OpenBMB/VoxCPM@4b8dd4440d33396b3f429201f8af0529b4d2c601
+runpod==2.4.0
+soundfile==0.12.1
+numpy
+huggingface_hub
