@@ -34,6 +34,11 @@ import subprocess
 import tempfile
 import time
 
+if os.path.isdir("/app") and os.access("/app", os.W_OK):
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/app/.inductor_cache")
+    os.environ.setdefault("TRITON_CACHE_DIR", "/app/.triton_cache")
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+
 import numpy as np
 import runpod
 import soundfile as sf
@@ -48,17 +53,10 @@ _PROCESS_T0 = time.perf_counter()
 _cold_start_s = None
 _first_job_pending = True
 
-# Same patches as the proven Space app: torch.compile off and a
-# soundfile-based torchaudio.load.
-torch.compile = lambda model, *a, **k: model  # noqa: E731
-try:
-    import torch._dynamo
 
-    torch._dynamo.config.disable = True
-except Exception:
-    pass
-
-
+# Soundfile-based torchaudio.load patch kept for parity; torch.compile stays
+# enabled on persistent RunPod workers so VoxCPM2Model.optimize() captures
+# reduce-overhead CUDA graphs.
 def _patch_torchaudio_load():
     import torchaudio
 
@@ -115,13 +113,44 @@ def _assert_prompt_cache_api(tts_model) -> None:
     )
 
 
+def _optimize_stateless_only(tts_model) -> None:
+    """R2b fallback (VCP_COMPILE_SCOPE=stateless): compile only stateless LocEnc + LocDiT."""
+    inner = tts_model.tts_model
+    inner._feat_encoder_raw = inner.feat_encoder
+    inner.feat_encoder = torch.compile(
+        inner.feat_encoder, mode="reduce-overhead", fullgraph=True
+    )
+    inner.feat_decoder.estimator = torch.compile(
+        inner.feat_decoder.estimator, mode="reduce-overhead", fullgraph=True
+    )
+    inner.generate(
+        target_text="Hello, this is the first test sentence.",
+        max_len=10,
+        inference_timesteps=15,
+        cfg_value=2.0,
+    )
+
+
 def load_model():
     global _model
     if _model is None:
         from voxcpm import VoxCPM
 
-        print("Loading VoxCPM model...")
-        _model = VoxCPM.from_pretrained(MODEL_ID, load_denoiser=False)
+        scope = (os.environ.get("VCP_COMPILE_SCOPE") or "full").strip().lower()
+        print(f"Loading VoxCPM model (compile_scope={scope})...")
+        if scope == "stateless":
+            _model = VoxCPM.from_pretrained(
+                MODEL_ID, load_denoiser=False, optimize=False
+            )
+            _optimize_stateless_only(_model)
+        elif scope == "off":
+            _model = VoxCPM.from_pretrained(
+                MODEL_ID, load_denoiser=False, optimize=False
+            )
+        else:
+            _model = VoxCPM.from_pretrained(
+                MODEL_ID, load_denoiser=False, optimize=True
+            )
         _assert_prompt_cache_api(_model)
         print("Model loaded.")
     return _model
@@ -461,13 +490,10 @@ def handler(job):
     return out
 
 
-# Load at process start (billed as worker init, not inside a job), then
-# one warm-up generate so the first real job skips CUDA warm-up cost.
+# Load at process start (billed as worker init, not inside a job).
+# VoxCPM.__init__(optimize=True) runs one 10-patch warm-up pass internally,
+# triggering TorchInductor compilation and CUDAGraph capture once before ready.
 load_model()
-try:
-    _generate_impl("မင်္ဂလာပါ။", "", None, False, "", 2.0, True, False)
-except Exception as exc:  # noqa: BLE001
-    print(f"warm-up generate failed: {exc}")
 _cold_start_s = round(time.perf_counter() - _PROCESS_T0, 2)
 print(f"Worker ready. cold_start_s={_cold_start_s}")
 
