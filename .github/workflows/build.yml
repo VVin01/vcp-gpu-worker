@@ -32,6 +32,6 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache,mode=max
+          tags: ghcr.io/vvin01/vcp-gpu-worker:sha-${{ github.sha }}
+          cache-from: type=registry,ref=ghcr.io/vvin01/vcp-gpu-worker:buildcache
+          cache-to: type=registry,ref=ghcr.io/vvin01/vcp-gpu-worker:buildcache,mode=max
