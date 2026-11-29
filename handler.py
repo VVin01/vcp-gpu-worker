@@ -23,12 +23,15 @@ Logs carry lengths and hashes only, never text or reference audio.
 """
 
 import base64
+from collections import OrderedDict
 import gc
 import hashlib
+import inspect
 import io
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 import numpy as np
@@ -38,6 +41,8 @@ import torch
 
 MODEL_ID = "openbmb/VoxCPM2"
 MAX_OUTPUT_B64 = 7 * 1024 * 1024  # hard ceiling per the design report
+_PROMPT_CACHE_MAX = 16
+_PROMPT_CACHE_LRU: OrderedDict[tuple[str, bool, str], dict] = OrderedDict()
 
 _PROCESS_T0 = time.perf_counter()
 _cold_start_s = None
@@ -71,6 +76,45 @@ _patch_torchaudio_load()
 _model = None
 
 
+def _assert_prompt_cache_api(tts_model) -> None:
+    """Fail fast at worker boot if a future voxcpm pin changes prompt-cache APIs."""
+    inner = getattr(tts_model, "tts_model", None)
+    assert inner is not None, "VoxCPM instance missing .tts_model"
+    build_fn = getattr(inner, "build_prompt_cache", None)
+    gen_fn = getattr(inner, "generate_with_prompt_cache", None)
+    assert callable(build_fn), "VoxCPM2Model missing callable build_prompt_cache"
+    assert callable(gen_fn), "VoxCPM2Model missing callable generate_with_prompt_cache"
+
+    build_params = set(inspect.signature(build_fn).parameters)
+    expected_build = {"prompt_text", "prompt_wav_path", "reference_wav_path"}
+    assert expected_build <= build_params, (
+        f"build_prompt_cache signature mismatch: missing {sorted(expected_build - build_params)}"
+    )
+
+    gen_sig_target = gen_fn
+    gen_params_obj = inspect.signature(gen_fn).parameters
+    if "target_text" not in gen_params_obj and callable(
+        getattr(inner, "_generate_with_prompt_cache", None)
+    ):
+        gen_sig_target = inner._generate_with_prompt_cache
+    gen_params = set(inspect.signature(gen_sig_target).parameters)
+    expected_gen = {
+        "target_text",
+        "prompt_cache",
+        "min_len",
+        "max_len",
+        "inference_timesteps",
+        "cfg_value",
+        "retry_badcase",
+        "retry_badcase_max_times",
+        "retry_badcase_ratio_threshold",
+        "seed",
+    }
+    assert expected_gen <= gen_params, (
+        f"generate_with_prompt_cache signature mismatch: missing {sorted(expected_gen - gen_params)}"
+    )
+
+
 def load_model():
     global _model
     if _model is None:
@@ -78,6 +122,7 @@ def load_model():
 
         print("Loading VoxCPM model...")
         _model = VoxCPM.from_pretrained(MODEL_ID, load_denoiser=False)
+        _assert_prompt_cache_api(_model)
         print("Model loaded.")
     return _model
 
@@ -94,6 +139,101 @@ def split_text(text: str) -> list[str]:
     return [t.strip() for t in smart.split("\n") if t.strip()]
 
 
+def _write_reference_bytes(raw: bytes) -> str:
+    """Decode raw reference bytes to a 16 kHz mono WAV file for VoxCPM2."""
+    tmp_dir = tempfile.gettempdir()
+    src = os.path.join(tmp_dir, "ref_in.bin")
+    dst = os.path.join(tmp_dir, "ref.wav")
+    with open(src, "wb") as fh:
+        fh.write(raw)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", src, "-ac", "1", "-ar", "16000", dst],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        return dst
+    except Exception:
+        if raw[:4] == b"RIFF":
+            with open(dst, "wb") as fh:
+                fh.write(raw)
+            return dst
+        raise
+
+
+def _write_reference(ref: dict | None) -> str | None:
+    """Decode the reference payload to a 16 kHz mono WAV file the model can load."""
+    if not ref or not ref.get("b64"):
+        return None
+    raw = base64.b64decode(ref["b64"])
+    if not raw:
+        return None
+    return _write_reference_bytes(raw)
+
+
+def _cleanup_reference_tmp() -> None:
+    tmp_dir = tempfile.gettempdir()
+    for name in ("ref_in.bin", "ref.wav"):
+        path = os.path.join(tmp_dir, name)
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def _resolve_prompt_cache(
+    tts_model,
+    ref: dict | None,
+    use_prompt_text: bool,
+    prompt_text_input: str,
+) -> dict | None:
+    """Return a cached or freshly built prompt_cache for the reference payload.
+
+    LRU key uses sha256 computed over the received reference bytes (never the
+    caller's sha256 field), paired with (use_prompt_text, prompt_text).
+    """
+    if not ref or not ref.get("b64"):
+        return None
+    raw = base64.b64decode(ref["b64"])
+    if not raw:
+        return None
+    ref_sha256 = hashlib.sha256(raw).hexdigest()
+    use_pt = bool(use_prompt_text)
+    pt_clean = (prompt_text_input or "").strip()
+    eff_use_pt = bool(use_pt and pt_clean)
+    key = (ref_sha256, use_pt, pt_clean)
+
+    if key in _PROMPT_CACHE_LRU:
+        _PROMPT_CACHE_LRU.move_to_end(key)
+        print(
+            "ref_cache status=hit sha256=%s lru_size=%d"
+            % (ref_sha256[:12], len(_PROMPT_CACHE_LRU))
+        )
+        return _PROMPT_CACHE_LRU[key]
+
+    try:
+        ref_path = _write_reference_bytes(raw)
+        with torch.inference_mode():
+            cache = tts_model.tts_model.build_prompt_cache(
+                prompt_text=pt_clean if eff_use_pt else None,
+                prompt_wav_path=ref_path if eff_use_pt else None,
+                reference_wav_path=ref_path,
+            )
+    finally:
+        _cleanup_reference_tmp()
+
+    _PROMPT_CACHE_LRU[key] = cache
+    while len(_PROMPT_CACHE_LRU) > _PROMPT_CACHE_MAX:
+        _PROMPT_CACHE_LRU.popitem(last=False)
+    print(
+        "ref_cache status=miss sha256=%s lru_size=%d"
+        % (ref_sha256[:12], len(_PROMPT_CACHE_LRU))
+    )
+    return cache
+
+
 def _generate_impl(
     text_input,
     control_instruction,
@@ -103,8 +243,13 @@ def _generate_impl(
     cfg_value_input,
     do_normalize,
     denoise,
+    *,
+    prompt_cache_override: dict | None = None,
+    has_ref_override: bool | None = None,
+    seed: int | None = None,
+    bypass_prompt_cache: bool = False,
 ):
-    """Identical synthesis body to the proven Space app."""
+    """Synthesis body with intra-call prompt_cache reuse (bit-exact with VoxCPM.generate)."""
     tts_model = load_model()
     sample_rate = int(tts_model.tts_model.sample_rate)
 
@@ -115,31 +260,73 @@ def _generate_impl(
         return (sample_rate, np.zeros(100, dtype=np.float32))
 
     ref_audio = reference_wav_path_input
-    has_ref = bool(ref_audio) and os.path.exists(ref_audio)
+    has_ref = (
+        bool(has_ref_override)
+        if has_ref_override is not None
+        else (bool(ref_audio) and os.path.exists(ref_audio))
+    )
 
-    gen_kwargs = {
-        "cfg_value": float(cfg_value_input or 2.0),
+    cache_gen_kwargs = {
+        "min_len": 2,
+        "max_len": 4096,
         "inference_timesteps": 15,
+        "cfg_value": float(cfg_value_input or 2.0),
+        "retry_badcase": True,
+        "retry_badcase_max_times": 3,
+        "retry_badcase_ratio_threshold": 6.0,
     }
     style = None
+    fixed_prompt_cache = prompt_cache_override
+    legacy_ref_kwargs: dict = {}
+
     if has_ref:
-        gen_kwargs["reference_wav_path"] = ref_audio
-        if use_prompt_text and prompt_text_input and prompt_text_input.strip():
-            gen_kwargs["prompt_wav_path"] = ref_audio
-            gen_kwargs["prompt_text"] = prompt_text_input.strip()
+        eff_use_pt = bool(
+            use_prompt_text and prompt_text_input and prompt_text_input.strip()
+        )
+        pt_clean = prompt_text_input.strip() if eff_use_pt else None
+        if bypass_prompt_cache:
+            legacy_ref_kwargs["reference_wav_path"] = ref_audio
+            if eff_use_pt:
+                legacy_ref_kwargs["prompt_wav_path"] = ref_audio
+                legacy_ref_kwargs["prompt_text"] = pt_clean
+        elif fixed_prompt_cache is None:
+            with torch.inference_mode():
+                fixed_prompt_cache = tts_model.tts_model.build_prompt_cache(
+                    prompt_text=pt_clean,
+                    prompt_wav_path=ref_audio if eff_use_pt else None,
+                    reference_wav_path=ref_audio,
+                )
     else:
         style = (control_instruction or "").strip() or None
 
     silence = np.zeros(int(sample_rate * 0.5), dtype=np.float32)
     parts: list[np.ndarray] = []
     chunks = split_text(text)
+    sent_idx = 0
     for i, chunk in enumerate(chunks):
         if len(chunk) < 2:
             continue
         safe_text = f"({style}) {chunk}" if style else chunk
         safe_text = safe_text + " "
+        norm_text = re.sub(r"\s+", " ", safe_text.replace("\n", " "))
+        step_seed = (int(seed) + sent_idx) if seed is not None else None
+        sent_idx += 1
         with torch.inference_mode():
-            wav = tts_model.generate(text=safe_text, **gen_kwargs)
+            if bypass_prompt_cache:
+                wav = tts_model.generate(
+                    text=safe_text,
+                    cfg_value=cache_gen_kwargs["cfg_value"],
+                    inference_timesteps=cache_gen_kwargs["inference_timesteps"],
+                    seed=step_seed,
+                    **legacy_ref_kwargs,
+                )
+            else:
+                wav = tts_model.tts_model.generate_with_prompt_cache(
+                    target_text=norm_text,
+                    prompt_cache=fixed_prompt_cache,
+                    seed=step_seed,
+                    **cache_gen_kwargs,
+                )
         if isinstance(wav, tuple):
             wav = wav[0]
         if isinstance(wav, torch.Tensor):
@@ -159,31 +346,6 @@ def _generate_impl(
     if not parts:
         return (sample_rate, np.zeros(100, dtype=np.float32))
     return (sample_rate, np.concatenate(parts))
-
-
-def _write_reference(ref: dict) -> str | None:
-    """Decode the reference payload to a WAV file the model can load.
-    ffmpeg normalises any input format to mono WAV; a plain WAV payload
-    is used raw if ffmpeg fails."""
-    if not ref or not ref.get("b64"):
-        return None
-    raw = base64.b64decode(ref["b64"])
-    src = "/tmp/ref_in.bin"
-    dst = "/tmp/ref.wav"
-    with open(src, "wb") as fh:
-        fh.write(raw)
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", src, "-ac", "1", dst],
-            check=True, capture_output=True, timeout=60,
-        )
-        return dst
-    except Exception:
-        if raw[:4] == b"RIFF":
-            with open(dst, "wb") as fh:
-                fh.write(raw)
-            return dst
-        raise
 
 
 def _versions() -> dict:
@@ -214,23 +376,48 @@ def handler(job):
     if not text.strip():
         return {"error": "[empty] no text"}
 
-    seed = inp.get("seed")
+    seed_raw = inp.get("seed")
+    seed = int(seed_raw) if seed_raw is not None else None
     if seed is not None:
-        torch.manual_seed(int(seed))
+        torch.manual_seed(seed)
+
+    ref_input = inp.get("reference")
+    use_pt = bool(inp.get("use_prompt_text"))
+    prompt_text = inp.get("prompt_text") or ""
+    bypass_cache = bool(inp.get("_bypass_prompt_cache"))
 
     t0 = time.perf_counter()
     try:
-        ref_path = _write_reference(inp.get("reference"))
-        sample_rate, wav = _generate_impl(
-            text,
-            inp.get("control_instruction") or "",
-            ref_path,
-            bool(inp.get("use_prompt_text")),
-            inp.get("prompt_text") or "",
-            inp.get("cfg_value") or 2.0,
-            bool(inp.get("do_normalize", True)),
-            bool(inp.get("denoise")),
-        )
+        tts_model = load_model()
+        ref_path = None
+        prompt_cache = None
+        has_ref = False
+        try:
+            if bypass_cache:
+                ref_path = _write_reference(ref_input)
+                has_ref = bool(ref_path) and os.path.exists(ref_path)
+            else:
+                prompt_cache = _resolve_prompt_cache(
+                    tts_model, ref_input, use_pt, prompt_text
+                )
+                has_ref = prompt_cache is not None
+            sample_rate, wav = _generate_impl(
+                text,
+                inp.get("control_instruction") or "",
+                ref_path,
+                use_pt,
+                prompt_text,
+                inp.get("cfg_value") or 2.0,
+                bool(inp.get("do_normalize", True)),
+                bool(inp.get("denoise")),
+                prompt_cache_override=prompt_cache,
+                has_ref_override=has_ref,
+                seed=seed,
+                bypass_prompt_cache=bypass_cache,
+            )
+        finally:
+            if bypass_cache:
+                _cleanup_reference_tmp()
     except torch.cuda.OutOfMemoryError as exc:
         return {"error": f"[oom] {exc}", "refresh_worker": True}
     except RuntimeError as exc:
