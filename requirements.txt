@@ -2,7 +2,10 @@
 torch==2.11.0
 torchaudio==2.11.0
 voxcpm @ git+https://github.com/OpenBMB/VoxCPM@4b8dd4440d33396b3f429201f8af0529b4d2c601
-runpod==2.4.0
+# runpod 2.x needs tomlkit>=0.15.2 but gradio (via voxcpm) caps tomlkit<0.14.0;
+# runpod 1.7.13 needs only tomlkit>=0.12.2, so it resolves. Handler API
+# (runpod.serverless.start) is identical in 1.x.
+runpod==1.7.13
 soundfile==0.12.1
 numpy
 huggingface_hub
