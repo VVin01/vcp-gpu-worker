@@ -119,7 +119,7 @@ def _generate_impl(
 
     gen_kwargs = {
         "cfg_value": float(cfg_value_input or 2.0),
-        "inference_timesteps": 15,
+        "inference_timesteps": 10,
     }
     style = None
     if has_ref:
