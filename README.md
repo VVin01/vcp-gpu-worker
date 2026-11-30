@@ -15,3 +15,16 @@ OUT {ok, audio_b64 (FLAC), format, sample_rate, samples, duration_s,
      cold_start_s, versions}
 ERR {"error": "[bad_input|empty|oom|cuda|output_too_large|internal] ...",
      "refresh_worker"?: true}
+
+## R2b baked compile caches (branch opt/r2b-baked-cache)
+
+`r2b_cache/inductor` (415 files, 33.9 MB) and `r2b_cache/triton`
+(3,233 files, 20.7 MB) were harvested 2026-11-30 from a live R3-image
+worker (RTX 4090 pod): full boot compile (cold_start_s 107.9) plus three
+synth shapes (no-ref / ref / ref+prompt_text, all ok at RTF ~0.25).
+The Dockerfile COPYs them to /app/.inductor_cache and /app/.triton_cache,
+the exact paths handler.py sets for TORCHINDUCTOR_CACHE_DIR /
+TRITON_CACHE_DIR, so fresh workers and FlashBoot restores load compiled
+kernels instead of re-compiling (~110 s boot compile). Arch-scoped to
+sm_89 (RTX 4090); other GPUs miss the cache and compile as before.
+Re-harvest after any torch/voxcpm pin change.
