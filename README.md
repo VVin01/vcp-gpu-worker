@@ -54,6 +54,13 @@ Changes in handler.py (all other behaviour byte-identical):
    The token is **never** printed, logged, or included in any output.
    Returns `{ok, uploaded_bytes, diag}`.
 
+3. **`op: "harvest_dump"`** — chunked cache-tar return via job outputs (no
+   credential needed). Builds the tar once (same three synth shapes as
+   `harvest`), caches it in-process, then returns a single 4 MiB base64 chunk
+   per call. The caller issues sequential jobs `index=0..N-1` and assembles
+   the tar client-side. Returns
+   `{ok, index, total_chunks, tar_bytes, tar_sha256, b64, diag}`.
+
 Diagnostic decision tree (Phase B, run by Hammock):
 - **Case A/B/C** (path/env/FX flag): `dirs_pre` shows baked file counts,
   `dirs_post` grows a different dir or FX flag ≠ "1" → code fix, no re-harvest.

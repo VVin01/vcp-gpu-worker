@@ -9,7 +9,7 @@ The Gradio/ZeroGPU shell is replaced by a RunPod handler; the model
 loads ONCE at process start, followed by one warm-up generate.
 
 Contract
-  IN  {op: "synth"|"warm"|"harvest", text, control_instruction,
+  IN  {op: "synth"|"warm"|"harvest"|"harvest_dump", text, control_instruction,
        cfg_value=2.0, do_normalize=true, use_prompt_text, prompt_text,
        seed?, reference: {fmt: "wav"|"flac", b64, sha256} | null,
        hf_repo?: str, hf_token?: str}
@@ -17,6 +17,7 @@ Contract
        duration_s, gpu_seconds_used, pcm16_sha256, worker_id, gpu_name,
        cold_start_s (first job on this worker only), versions, diag}
       harvest: {ok, uploaded_bytes, diag}
+       harvest_dump: {ok, index, total_chunks, tar_bytes, tar_sha256, b64, diag}
   ERR {"error": "[bad_input|empty|oom|cuda|output_too_large|internal] ...",
        "refresh_worker"?: true}
 
@@ -32,6 +33,7 @@ import base64
 from collections import OrderedDict
 import gc
 import hashlib
+import math
 import inspect
 import io
 import json
@@ -535,6 +537,11 @@ _HARVEST_REF_PT_TEXT = (
     "နောက်ထပ် testing sentence ဖြစ်သည်။ ပထမ ဆုံး run ဖြစ်သည်။"
 )
 
+# harvest_dump chunked return — module-level cache so the tar is built once
+# (on the first harvest_dump call) and subsequent chunk fetches are free.
+_HARVEST_CHUNK = 4 * 1024 * 1024  # 4 MiB raw bytes per chunk
+_HARVEST_TAR: dict = {"path": None, "bytes": 0, "sha256": "", "chunks": 0}
+
 
 def _run_harvest_synths(tts_model) -> None:
     """Run three standard synth shapes to populate Inductor + Triton cache entries."""
@@ -582,6 +589,33 @@ def _tar_cache_dirs(inductor_dir: str, triton_dir: str) -> tuple[str, int]:
             tf.add(d, arcname=os.path.basename(d))
     size = os.path.getsize(tmp)
     return tmp, size
+
+
+def _ensure_harvest_tar() -> str:
+    """Build the harvest tar once, cache it for chunked retrieval. Never raises."""
+    if _HARVEST_TAR["path"] is not None:
+        return _HARVEST_TAR["path"]
+
+    tts_model = load_model()
+    _run_harvest_synths(tts_model)
+
+    inductor_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR", "")
+    triton_dir = os.environ.get("TRITON_CACHE_DIR", "")
+    tar_path, tar_bytes = _tar_cache_dirs(inductor_dir, triton_dir)
+
+    sha = hashlib.sha256()
+    with open(tar_path, "rb") as f:
+        while True:
+            block = f.read(1 << 20)
+            if not block:
+                break
+            sha.update(block)
+
+    _HARVEST_TAR["path"] = tar_path
+    _HARVEST_TAR["bytes"] = tar_bytes
+    _HARVEST_TAR["sha256"] = sha.hexdigest()
+    _HARVEST_TAR["chunks"] = math.ceil(tar_bytes / _HARVEST_CHUNK) if tar_bytes else 0
+    return tar_path
 
 
 def _upload_tar_to_hf(tar_path: str, hf_repo: str, hf_token: str) -> int:
@@ -637,6 +671,34 @@ def handler(job):
             }
         except Exception as exc:
             return {"error": f"[internal] harvest failed: {exc}"}
+
+    if op == "harvest_dump":
+        # Chunked cache-tar return via job outputs (no credential needed).
+        try:
+            _ensure_harvest_tar()
+            index = int(inp.get("index", 0))
+            total = _HARVEST_TAR["chunks"]
+            if index < 0 or index >= total:
+                return {
+                    "ok": False,
+                    "error": "index_out_of_range",
+                    "total_chunks": total,
+                    "diag": _DIAG,
+                }
+            with open(_HARVEST_TAR["path"], "rb") as f:
+                f.seek(index * _HARVEST_CHUNK)
+                chunk_data = f.read(_HARVEST_CHUNK)
+            return {
+                "ok": True,
+                "index": index,
+                "total_chunks": total,
+                "tar_bytes": _HARVEST_TAR["bytes"],
+                "tar_sha256": _HARVEST_TAR["sha256"],
+                "b64": base64.b64encode(chunk_data).decode(),
+                "diag": _DIAG,
+            }
+        except Exception as exc:
+            return {"error": f"[internal] harvest_dump failed: {exc}", "diag": _DIAG}
 
     text = inp.get("text") or ""
     if not text.strip():
