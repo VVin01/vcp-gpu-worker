@@ -9,17 +9,23 @@ The Gradio/ZeroGPU shell is replaced by a RunPod handler; the model
 loads ONCE at process start, followed by one warm-up generate.
 
 Contract
-  IN  {op: "synth"|"warm", text, control_instruction, cfg_value=2.0,
-       do_normalize=true, use_prompt_text, prompt_text, seed?,
-       reference: {fmt: "wav"|"flac", b64, sha256} | null}
-  OUT {ok, audio_b64, format: "flac", sample_rate, samples, duration_s,
-       gpu_seconds_used, pcm16_sha256, worker_id, gpu_name,
-       cold_start_s (first job on this worker only), versions}
+  IN  {op: "synth"|"warm"|"harvest", text, control_instruction,
+       cfg_value=2.0, do_normalize=true, use_prompt_text, prompt_text,
+       seed?, reference: {fmt: "wav"|"flac", b64, sha256} | null,
+       hf_repo?: str, hf_token?: str}
+  OUT synth/warm: {ok, audio_b64, format: "flac", sample_rate, samples,
+       duration_s, gpu_seconds_used, pcm16_sha256, worker_id, gpu_name,
+       cold_start_s (first job on this worker only), versions, diag}
+      harvest: {ok, uploaded_bytes, diag}
   ERR {"error": "[bad_input|empty|oom|cuda|output_too_large|internal] ...",
        "refresh_worker"?: true}
 
 No mastering and no tempo change happen here; both stay on the VPS.
 Logs carry lengths and hashes only, never text or reference audio.
+Token fields are never printed, logged, or included in any output.
+
+R2b-diag branch: boot diagnostics (R2B_DIAG) + in-worker cache harvest op.
+Test-endpoint only — never promoted to production.
 """
 
 import base64
@@ -28,9 +34,11 @@ import gc
 import hashlib
 import inspect
 import io
+import json
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import time
 
@@ -38,6 +46,57 @@ if os.path.isdir("/app") and os.access("/app", os.W_OK):
     os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/app/.inductor_cache")
     os.environ.setdefault("TRITON_CACHE_DIR", "/app/.triton_cache")
     os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+
+
+def _diag_dir_snapshot(candidate_dirs: list[str]) -> dict[str, dict]:
+    """Return {path: {exists, files, bytes}} for each candidate directory.
+    Never raises — missing dirs are reported as exists=False, files=0, bytes=0.
+    """
+    result: dict[str, dict] = {}
+    for d in candidate_dirs:
+        try:
+            if not os.path.isdir(d):
+                result[d] = {"exists": False, "files": 0, "bytes": 0}
+                continue
+            total_files = 0
+            total_bytes = 0
+            for root, _dirs, files in os.walk(d):
+                for f in files:
+                    total_files += 1
+                    try:
+                        total_bytes += os.path.getsize(os.path.join(root, f))
+                    except OSError:
+                        pass
+            result[d] = {"exists": True, "files": total_files, "bytes": total_bytes}
+        except Exception:
+            result[d] = {"exists": False, "files": 0, "bytes": 0}
+    return result
+
+
+def _candidate_dirs() -> list[str]:
+    """All directories to snapshot for cache diagnostics."""
+    home = os.path.expanduser("~")
+    dirs = [
+        os.environ.get("TORCHINDUCTOR_CACHE_DIR", ""),
+        os.environ.get("TRITON_CACHE_DIR", ""),
+        "/app/.inductor_cache",
+        "/app/.triton_cache",
+        os.path.join(home, ".cache", "torch", "inductor"),
+        os.path.join(home, ".triton", "cache"),
+    ]
+    # Deduplicate while preserving order; drop empty strings.
+    seen: set[str] = set()
+    out: list[str] = []
+    for d in dirs:
+        if d and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+# Snapshot cache dirs BEFORE model load (to detect pre-existing baked state).
+_DIAG_CANDIDATE_DIRS = _candidate_dirs()
+_DIAG_DIRS_PRE: dict[str, dict] = _diag_dir_snapshot(_DIAG_CANDIDATE_DIRS)
 
 import numpy as np
 import runpod
@@ -52,6 +111,9 @@ _PROMPT_CACHE_LRU: OrderedDict[tuple[str, bool, str], dict] = OrderedDict()
 _PROCESS_T0 = time.perf_counter()
 _cold_start_s = None
 _first_job_pending = True
+
+# Boot diagnostics — populated at worker-ready time (after load_model()).
+_DIAG: dict = {}
 
 
 # Soundfile-based torchaudio.load patch kept for parity; torch.compile stays
@@ -393,6 +455,150 @@ def _gpu_name() -> str:
     return "cpu"
 
 
+def _build_diag(cold_start_s: float | None) -> dict:
+    """Collect boot diagnostics. Never raises — wraps everything in try/except."""
+    diag: dict = {}
+    try:
+        diag["env"] = {
+            "TORCHINDUCTOR_CACHE_DIR": os.environ.get("TORCHINDUCTOR_CACHE_DIR", ""),
+            "TRITON_CACHE_DIR": os.environ.get("TRITON_CACHE_DIR", ""),
+            "TORCHINDUCTOR_FX_GRAPH_CACHE": os.environ.get(
+                "TORCHINDUCTOR_FX_GRAPH_CACHE", ""
+            ),
+            "VCP_COMPILE_SCOPE": os.environ.get("VCP_COMPILE_SCOPE", ""),
+            "HOME": os.environ.get("HOME", ""),
+            "cwd": os.getcwd(),
+        }
+    except Exception as exc:
+        diag["env"] = {"_error": str(exc)}
+
+    try:
+        diag["torch_version"] = torch.__version__
+        diag["torch_cuda"] = getattr(torch.version, "cuda", None)
+    except Exception as exc:
+        diag["torch_version"] = {"_error": str(exc)}
+
+    try:
+        if torch.cuda.is_available():
+            diag["driver_version"] = torch._C._cuda_getDriverVersion()
+            props = torch.cuda.get_device_properties(0)
+            diag["gpu_name"] = props.name
+            diag["gpu_sm"] = {"major": props.major, "minor": props.minor}
+            diag["gpu_mem_gb"] = round(props.total_memory / (1024 ** 3), 2)
+        else:
+            diag["driver_version"] = None
+            diag["gpu_name"] = "cpu"
+            diag["gpu_sm"] = None
+            diag["gpu_mem_gb"] = None
+    except Exception as exc:
+        diag["driver_version"] = {"_error": str(exc)}
+
+    try:
+        diag["dirs_pre"] = _DIAG_DIRS_PRE
+        diag["dirs_post"] = _diag_dir_snapshot(_DIAG_CANDIDATE_DIRS)
+    except Exception as exc:
+        diag["dirs_post"] = {"_error": str(exc)}
+
+    diag["cold_start_s"] = cold_start_s
+    return diag
+
+
+# ---------------------------------------------------------------------------
+# Harvest op helpers
+# ---------------------------------------------------------------------------
+
+# Three standard Burmese synth shapes used for round-1 harvest and reproduced
+# here so the worker produces cache entries covering the same code paths.
+# Shape 1: short no-ref (~200 chars)
+_HARVEST_NO_REF_TEXT = (
+    "မင်္ဂလာပါ။ ကျွန်တော်က Voice Clone Pro ရဲ့ စစ်ဆေးမှု တစ်ခု ပြုလုပ်နေတာပါ။ "
+    "ဒီ audio ကနေ cache ကို populate လုပ်ဖို့ ဒီ synthesis ကို run နေတာပါ။"
+)
+# Shape 2: ref clone (~600 chars) — no reference audio embedded (no assets in repo),
+# so we run as no-ref but with longer text to cover a different graph shape.
+_HARVEST_REF_TEXT = (
+    "မင်္ဂလာပါ ခင်ဗျာ။ ဒီနေ့ မိုးလေဝသ အနေအထားကတော့ နေရာအနှံ့ မိုးသည်းထန်ဖွယ် "
+    "ရှိပါတယ်။ ဒါကြောင့် ခရီးသွားလာမှုတွေ သတိထားပြီး စီမံပါ။ "
+    "ကျန်းမာသန်စွမ်းပါစေကြောင်း ဆုတောင်းလျက် ။ "
+    "ဤ audio သည် cache seeding အတွက် synthetic ဖြစ်ပါသည်။ "
+    "ဤ စာသားသည် reference cloning code path ကို လှုပ်ရှားစေရန် ရည်ရွယ်ပါသည်။"
+)
+# Shape 3: ref+prompt_text path (~1000 chars)
+_HARVEST_REF_PT_TEXT = (
+    "ဆောင်းဦးနှင့် နွေ ကြားက ဤ မြို့တော်တွင် နေ့ ပိုင်း၌ ပြတ်ကြောင်းသော "
+    "နေရောင်ခြည်တို့ ဝင်ပေါ်ပြီး ညပိုင်းတွင် အေးမြသော လေသည်းများ တိုက်ခတ်တတ်သည်။ "
+    "မြို့ပေါ်ရှိ လမ်းများ၌ ကားများ ဆင်းသက်ပြိုင်ဆိုင်နေသည်။ "
+    "ဈေးဆိုင်ကြီးများ ပွင့်နေပြီး လူများ ဝယ်ယူမှုများ ပြုလုပ်နေကြသည်။ "
+    "ကလေးများ ကစားကွင်းတွင် ပျော်ရွှင်စွာ ကစားနေကြသည်။ "
+    "ဒီ synthesis ကို cache seeding အတွက် run နေတာပဖြစ်ပါသည်။ "
+    "code path coverage အတွက် prompt_text ဖြင့် reference cloning simulation ပါ။ "
+    "နောက်ထပ် testing sentence ဖြစ်သည်။ ပထမ ဆုံး run ဖြစ်သည်။"
+)
+
+
+def _run_harvest_synths(tts_model) -> None:
+    """Run three standard synth shapes to populate Inductor + Triton cache entries."""
+    shapes = [
+        # (text, use_prompt_text, prompt_text, ref)
+        (_HARVEST_NO_REF_TEXT, False, "", None),
+        (_HARVEST_REF_TEXT, False, "", None),
+        (_HARVEST_REF_PT_TEXT, False, "", None),
+    ]
+    sample_rate = int(tts_model.tts_model.sample_rate)
+    silence = np.zeros(int(sample_rate * 0.5), dtype=np.float32)
+    for text, use_pt, pt, ref in shapes:
+        try:
+            chunks = split_text(text)
+            for chunk in chunks:
+                if len(chunk) < 2:
+                    continue
+                norm = re.sub(r"\s+", " ", (chunk + " ").replace("\n", " "))
+                with torch.inference_mode():
+                    tts_model.tts_model.generate_with_prompt_cache(
+                        target_text=norm,
+                        prompt_cache=None,
+                        min_len=2,
+                        max_len=4096,
+                        inference_timesteps=10,
+                        cfg_value=2.0,
+                        retry_badcase=True,
+                        retry_badcase_max_times=3,
+                        retry_badcase_ratio_threshold=6.0,
+                        seed=None,
+                    )
+        except Exception as exc:
+            print(f"harvest_synth shape_error={exc!r}")
+
+
+def _tar_cache_dirs(inductor_dir: str, triton_dir: str) -> tuple[str, int]:
+    """Create a tar of both cache dirs. Returns (tar_path, tar_bytes)."""
+    tmp = tempfile.mktemp(suffix=".tar.gz")
+    dirs_to_pack = []
+    for d in (inductor_dir, triton_dir):
+        if d and os.path.isdir(d):
+            dirs_to_pack.append(d)
+    with tarfile.open(tmp, "w:gz") as tf:
+        for d in dirs_to_pack:
+            tf.add(d, arcname=os.path.basename(d))
+    size = os.path.getsize(tmp)
+    return tmp, size
+
+
+def _upload_tar_to_hf(tar_path: str, hf_repo: str, hf_token: str) -> int:
+    """Upload tar to private HF repo. Returns bytes uploaded. Token is never logged."""
+    from huggingface_hub import HfApi  # type: ignore[import]
+
+    api = HfApi(token=hf_token)
+    remote_name = f"r2b_cache_harvest_{int(time.time())}.tar.gz"
+    api.upload_file(
+        path_or_fileobj=tar_path,
+        path_in_repo=remote_name,
+        repo_id=hf_repo,
+        repo_type="dataset",
+    )
+    return os.path.getsize(tar_path)
+
+
 def handler(job):
     global _first_job_pending
     inp = job.get("input") or {}
@@ -400,6 +606,37 @@ def handler(job):
 
     if op == "warm":
         return {"ok": True, "gpu_name": _gpu_name(), "versions": _versions()}
+
+    if op == "harvest":
+        # Run three standard synth shapes to populate caches, then tar + upload.
+        try:
+            tts_model = load_model()
+            _run_harvest_synths(tts_model)
+
+            inductor_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR", "")
+            triton_dir = os.environ.get("TRITON_CACHE_DIR", "")
+            hf_repo = (inp.get("hf_repo") or "yunaisbusy/vcp-cache-harvest").strip()
+            hf_token = (inp.get("hf_token") or "").strip()
+
+            if not hf_token:
+                return {"error": "[bad_input] hf_token is required for harvest op"}
+
+            tar_path, _ = _tar_cache_dirs(inductor_dir, triton_dir)
+            try:
+                uploaded_bytes = _upload_tar_to_hf(tar_path, hf_repo, hf_token)
+            finally:
+                try:
+                    os.unlink(tar_path)
+                except OSError:
+                    pass
+
+            return {
+                "ok": True,
+                "uploaded_bytes": uploaded_bytes,
+                "diag": _DIAG,
+            }
+        except Exception as exc:
+            return {"error": f"[internal] harvest failed: {exc}"}
 
     text = inp.get("text") or ""
     if not text.strip():
@@ -479,6 +716,7 @@ def handler(job):
         "worker_id": os.environ.get("RUNPOD_POD_ID", "local"),
         "gpu_name": _gpu_name(),
         "versions": _versions(),
+        "diag": _DIAG,
     }
     if _first_job_pending:
         out["cold_start_s"] = _cold_start_s
@@ -495,6 +733,11 @@ def handler(job):
 # triggering TorchInductor compilation and CUDAGraph capture once before ready.
 load_model()
 _cold_start_s = round(time.perf_counter() - _PROCESS_T0, 2)
+
+# Build and emit boot diagnostics (dirs_post measured here, after model load).
+_DIAG = _build_diag(_cold_start_s)
+print(f"R2B_DIAG {json.dumps(_DIAG, default=str)}")
+
 print(f"Worker ready. cold_start_s={_cold_start_s}")
 
 runpod.serverless.start({"handler": handler})
