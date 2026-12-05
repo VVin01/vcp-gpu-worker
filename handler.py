@@ -12,9 +12,16 @@ Contract
   IN  {op: "synth"|"warm", text, control_instruction, cfg_value=2.0,
        do_normalize=true, use_prompt_text, prompt_text, seed?,
        reference: {fmt: "wav"|"flac", b64, sha256} | null}
+  IN  {op: "synth_batch", items: [{id?, segment_index?, text, seed?, control_instruction?}],
+       control_instruction?, cfg_value=2.0, do_normalize=true, use_prompt_text,
+       prompt_text, seed?, reference: {fmt: "wav"|"flac", b64, sha256} | null}
   OUT {ok, audio_b64, format: "flac", sample_rate, samples, duration_s,
        gpu_seconds_used, pcm16_sha256, worker_id, gpu_name,
        cold_start_s (first job on this worker only), versions}
+  OUT (synth_batch)
+      {ok, op: "synth_batch", results: [{id, segment_index, ok, audio_b64, format,
+       sample_rate, samples, duration_s, pcm16_sha256}], count, sample_rate,
+       total_duration_s, gpu_seconds_used, worker_id, gpu_name, cold_start_s?, versions}
   ERR {"error": "[bad_input|empty|oom|cuda|output_too_large|internal] ...",
        "refresh_worker"?: true}
 
@@ -28,11 +35,14 @@ import gc
 import hashlib
 import inspect
 import io
+import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
+from typing import Any
 
 if os.path.isdir("/app") and os.access("/app", os.W_OK):
     os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/app/.inductor_cache")
@@ -52,6 +62,8 @@ _PROMPT_CACHE_LRU: OrderedDict[tuple[str, bool, str], dict] = OrderedDict()
 _PROCESS_T0 = time.perf_counter()
 _cold_start_s = None
 _first_job_pending = True
+_SEED_SEGMENT_STRIDE = 1000
+_BATCH_JSON_HEADROOM_BYTES = 4096
 
 
 # Soundfile-based torchaudio.load patch kept for parity; torch.compile stays
@@ -168,48 +180,48 @@ def split_text(text: str) -> list[str]:
     return [t.strip() for t in smart.split("\n") if t.strip()]
 
 
-def _write_reference_bytes(raw: bytes) -> str:
-    """Decode raw reference bytes to a 16 kHz mono WAV file for VoxCPM2."""
-    tmp_dir = tempfile.gettempdir()
-    src = os.path.join(tmp_dir, "ref_in.bin")
-    dst = os.path.join(tmp_dir, "ref.wav")
-    with open(src, "wb") as fh:
-        fh.write(raw)
+def _write_reference_bytes(raw: bytes) -> tuple[str, str]:
+    """Decode raw reference bytes to a 16 kHz mono WAV inside an isolated temp dir."""
+    tmp_dir = tempfile.mkdtemp(prefix="vcp_ref_")
+    ref_hash = hashlib.sha256(raw).hexdigest()[:16]
+    src = os.path.join(tmp_dir, f"{ref_hash}_in.bin")
+    dst = os.path.join(tmp_dir, f"{ref_hash}.wav")
     try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", src, "-ac", "1", "-ar", "16000", dst],
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
-        return dst
+        with open(src, "wb") as fh:
+            fh.write(raw)
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", src, "-ac", "1", "-ar", "16000", dst],
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+            return dst, tmp_dir
+        except Exception:
+            if raw[:4] == b"RIFF":
+                with open(dst, "wb") as fh:
+                    fh.write(raw)
+                return dst, tmp_dir
+            raise
     except Exception:
-        if raw[:4] == b"RIFF":
-            with open(dst, "wb") as fh:
-                fh.write(raw)
-            return dst
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
 
-def _write_reference(ref: dict | None) -> str | None:
-    """Decode the reference payload to a 16 kHz mono WAV file the model can load."""
+def _write_reference(ref: dict | None) -> tuple[str | None, str | None]:
+    """Decode the reference payload to an isolated 16 kHz mono WAV file."""
     if not ref or not ref.get("b64"):
-        return None
+        return None, None
     raw = base64.b64decode(ref["b64"])
     if not raw:
-        return None
+        return None, None
     return _write_reference_bytes(raw)
 
 
-def _cleanup_reference_tmp() -> None:
-    tmp_dir = tempfile.gettempdir()
-    for name in ("ref_in.bin", "ref.wav"):
-        path = os.path.join(tmp_dir, name)
-        try:
-            if os.path.exists(path):
-                os.unlink(path)
-        except OSError:
-            pass
+def _cleanup_reference_tmp(tmp_dir: str | None = None) -> None:
+    if not tmp_dir:
+        return
+    shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _resolve_prompt_cache(
@@ -242,8 +254,9 @@ def _resolve_prompt_cache(
         )
         return _PROMPT_CACHE_LRU[key]
 
+    tmp_dir: str | None = None
     try:
-        ref_path = _write_reference_bytes(raw)
+        ref_path, tmp_dir = _write_reference_bytes(raw)
         with torch.inference_mode():
             cache = tts_model.tts_model.build_prompt_cache(
                 prompt_text=pt_clean if eff_use_pt else None,
@@ -251,7 +264,7 @@ def _resolve_prompt_cache(
                 reference_wav_path=ref_path,
             )
     finally:
-        _cleanup_reference_tmp()
+        _cleanup_reference_tmp(tmp_dir)
 
     _PROMPT_CACHE_LRU[key] = cache
     while len(_PROMPT_CACHE_LRU) > _PROMPT_CACHE_MAX:
@@ -393,6 +406,174 @@ def _gpu_name() -> str:
     return "cpu"
 
 
+def _encode_flac_b64(wav: np.ndarray, sample_rate: int) -> tuple[str, int, str]:
+    """Convert float32 waveform to PCM_16 FLAC base64 + sha256 (matching Gradio)."""
+    pcm16 = (np.clip(wav, -1.0, 1.0) * 32767).astype(np.int16)
+    buf = io.BytesIO()
+    sf.write(buf, pcm16, sample_rate, format="FLAC", subtype="PCM_16")
+    audio_b64 = base64.b64encode(buf.getvalue()).decode()
+    sha = hashlib.sha256(pcm16.tobytes()).hexdigest()
+    return audio_b64, int(len(pcm16)), sha
+
+
+def _derive_batch_item_seed(base_seed: int | None, item_seed: Any, seg_index: int) -> int | None:
+    """Derive a deterministic per-item seed anchored by segment_index."""
+    if item_seed is not None:
+        return int(item_seed)
+    if base_seed is not None:
+        return int(base_seed) + int(seg_index) * _SEED_SEGMENT_STRIDE
+    return None
+
+
+def _prepare_reference_inputs(
+    tts_model,
+    ref_input: dict | None,
+    use_pt: bool,
+    prompt_text: str,
+    bypass_cache: bool,
+) -> tuple[dict | None, str | None, bool, str | None]:
+    """Resolve prompt_cache (or isolated ref_path on bypass) once per handler call."""
+    if bypass_cache:
+        ref_path, ref_tmp_dir = _write_reference(ref_input)
+        has_ref = bool(ref_path) and os.path.exists(ref_path)
+        return None, ref_path, has_ref, ref_tmp_dir
+    prompt_cache = _resolve_prompt_cache(tts_model, ref_input, use_pt, prompt_text)
+    return prompt_cache, None, (prompt_cache is not None), None
+
+
+def _map_synth_exception(exc: Exception) -> dict:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return {"error": f"[oom] {exc}", "refresh_worker": True}
+    if isinstance(exc, RuntimeError):
+        kind = "cuda" if "cuda" in str(exc).lower() else "internal"
+        out = {"error": f"[{kind}] {exc}"}
+        if kind == "cuda":
+            out["refresh_worker"] = True
+        return out
+    return {"error": f"[internal] {exc}"}
+
+
+def _handle_synth_batch(inp: dict) -> dict:
+    """Synthesize a batch of ~10-12 recap segments sharing one reference prompt cache."""
+    global _first_job_pending
+    items_raw = inp.get("items")
+    if items_raw is None:
+        return {"error": "[empty] no batch items"}
+    if not isinstance(items_raw, list):
+        return {"error": "[bad_input] items must be a list"}
+    if not items_raw:
+        return {"error": "[empty] batch items empty"}
+
+    normalized_items: list[dict] = []
+    total_chars = 0
+    for idx, item in enumerate(items_raw):
+        if not isinstance(item, dict):
+            return {"error": f"[bad_input] item {idx} must be an object"}
+        text = str(item.get("text") or "")
+        if not text.strip():
+            return {"error": f"[empty] batch item {idx} has empty text"}
+        seg_idx_raw = item.get("segment_index")
+        seg_idx = int(seg_idx_raw) if seg_idx_raw is not None else idx
+        item_id = item.get("id")
+        normalized_items.append({
+            "id": str(item_id) if item_id is not None else str(seg_idx),
+            "segment_index": seg_idx,
+            "text": text,
+            "seed": item.get("seed"),
+            "control_instruction": item.get("control_instruction"),
+        })
+        total_chars += len(text)
+
+    base_seed_raw = inp.get("seed")
+    base_seed = int(base_seed_raw) if base_seed_raw is not None else None
+    ref_input = inp.get("reference")
+    use_pt = bool(inp.get("use_prompt_text"))
+    prompt_text = inp.get("prompt_text") or ""
+    bypass_cache = bool(inp.get("_bypass_prompt_cache"))
+    default_ctrl = inp.get("control_instruction") or ""
+    cfg_value = inp.get("cfg_value") or 2.0
+    do_normalize = bool(inp.get("do_normalize", True))
+    denoise = bool(inp.get("denoise"))
+
+    t0 = time.perf_counter()
+    results: list[dict] = []
+    sample_rate = 0
+    running_b64_bytes = 0
+    ref_tmp_dir: str | None = None
+    try:
+        tts_model = load_model()
+        prompt_cache, ref_path, has_ref, ref_tmp_dir = _prepare_reference_inputs(
+            tts_model, ref_input, use_pt, prompt_text, bypass_cache
+        )
+        for item in normalized_items:
+            item_seed = _derive_batch_item_seed(base_seed, item["seed"], item["segment_index"])
+            if item_seed is not None:
+                torch.manual_seed(item_seed)
+            item_ctrl = item["control_instruction"] if item["control_instruction"] is not None else default_ctrl
+            sr, wav = _generate_impl(
+                item["text"],
+                item_ctrl,
+                ref_path,
+                use_pt,
+                prompt_text,
+                cfg_value,
+                do_normalize,
+                denoise,
+                prompt_cache_override=prompt_cache,
+                has_ref_override=has_ref,
+                seed=item_seed,
+                bypass_prompt_cache=bypass_cache,
+            )
+            sample_rate = sr
+            seg_b64, samples, sha = _encode_flac_b64(wav, sr)
+            running_b64_bytes += len(seg_b64)
+            if len(seg_b64) > MAX_OUTPUT_B64 or running_b64_bytes > (MAX_OUTPUT_B64 - _BATCH_JSON_HEADROOM_BYTES):
+                return {"error": "[output_too_large] batch result exceeds 7 MB base64"}
+            results.append({
+                "id": item["id"],
+                "segment_index": item["segment_index"],
+                "ok": True,
+                "audio_b64": seg_b64,
+                "format": "flac",
+                "sample_rate": sr,
+                "samples": samples,
+                "duration_s": round(samples / float(sr), 2) if sr else 0.0,
+                "pcm16_sha256": sha,
+            })
+    except Exception as exc:  # noqa: BLE001 - typed error surface by design
+        return _map_synth_exception(exc)
+    finally:
+        if ref_tmp_dir:
+            _cleanup_reference_tmp(ref_tmp_dir)
+
+    gpu_seconds_used = round(max(0.0, time.perf_counter() - t0), 2)
+    total_dur = round(sum(r["duration_s"] for r in results), 2)
+    out = {
+        "ok": True,
+        "op": "synth_batch",
+        "results": results,
+        "count": len(results),
+        "sample_rate": sample_rate,
+        "total_duration_s": total_dur,
+        "gpu_seconds_used": gpu_seconds_used,
+        "worker_id": os.environ.get("RUNPOD_POD_ID", "local"),
+        "gpu_name": _gpu_name(),
+        "versions": _versions(),
+    }
+    if _first_job_pending:
+        out["cold_start_s"] = _cold_start_s
+    encoded_json_len = len(json.dumps(out, separators=(",", ":")).encode("utf-8"))
+    if encoded_json_len > MAX_OUTPUT_B64:
+        return {"error": "[output_too_large] batch result exceeds 7 MB base64"}
+    if _first_job_pending:
+        _first_job_pending = False
+    print(
+        "synth_batch count=%d chars=%d ref=%s dur=%.2fs gpu_s=%.2f json_b=%d"
+        % (len(results), total_chars, bool(ref_input), total_dur, gpu_seconds_used, encoded_json_len)
+    )
+    return out
+
+
 def handler(job):
     global _first_job_pending
     inp = job.get("input") or {}
@@ -400,6 +581,12 @@ def handler(job):
 
     if op == "warm":
         return {"ok": True, "gpu_name": _gpu_name(), "versions": _versions()}
+
+    if op == "synth_batch":
+        return _handle_synth_batch(inp)
+
+    if op != "synth":
+        return {"error": f"[bad_input] unknown op: {op}"}
 
     text = inp.get("text") or ""
     if not text.strip():
@@ -416,54 +603,34 @@ def handler(job):
     bypass_cache = bool(inp.get("_bypass_prompt_cache"))
 
     t0 = time.perf_counter()
+    ref_tmp_dir: str | None = None
     try:
         tts_model = load_model()
-        ref_path = None
-        prompt_cache = None
-        has_ref = False
-        try:
-            if bypass_cache:
-                ref_path = _write_reference(ref_input)
-                has_ref = bool(ref_path) and os.path.exists(ref_path)
-            else:
-                prompt_cache = _resolve_prompt_cache(
-                    tts_model, ref_input, use_pt, prompt_text
-                )
-                has_ref = prompt_cache is not None
-            sample_rate, wav = _generate_impl(
-                text,
-                inp.get("control_instruction") or "",
-                ref_path,
-                use_pt,
-                prompt_text,
-                inp.get("cfg_value") or 2.0,
-                bool(inp.get("do_normalize", True)),
-                bool(inp.get("denoise")),
-                prompt_cache_override=prompt_cache,
-                has_ref_override=has_ref,
-                seed=seed,
-                bypass_prompt_cache=bypass_cache,
-            )
-        finally:
-            if bypass_cache:
-                _cleanup_reference_tmp()
-    except torch.cuda.OutOfMemoryError as exc:
-        return {"error": f"[oom] {exc}", "refresh_worker": True}
-    except RuntimeError as exc:
-        kind = "cuda" if "cuda" in str(exc).lower() else "internal"
-        out = {"error": f"[{kind}] {exc}"}
-        if kind == "cuda":
-            out["refresh_worker"] = True
-        return out
+        prompt_cache, ref_path, has_ref, ref_tmp_dir = _prepare_reference_inputs(
+            tts_model, ref_input, use_pt, prompt_text, bypass_cache
+        )
+        sample_rate, wav = _generate_impl(
+            text,
+            inp.get("control_instruction") or "",
+            ref_path,
+            use_pt,
+            prompt_text,
+            inp.get("cfg_value") or 2.0,
+            bool(inp.get("do_normalize", True)),
+            bool(inp.get("denoise")),
+            prompt_cache_override=prompt_cache,
+            has_ref_override=has_ref,
+            seed=seed,
+            bypass_prompt_cache=bypass_cache,
+        )
     except Exception as exc:  # noqa: BLE001 - typed error surface by design
-        return {"error": f"[internal] {exc}"}
+        return _map_synth_exception(exc)
+    finally:
+        if ref_tmp_dir:
+            _cleanup_reference_tmp(ref_tmp_dir)
     gpu_seconds_used = round(max(0.0, time.perf_counter() - t0), 2)
 
-    # Match Gradio's float32 -> int16 conversion exactly, then FLAC.
-    pcm16 = (np.clip(wav, -1.0, 1.0) * 32767).astype(np.int16)
-    buf = io.BytesIO()
-    sf.write(buf, pcm16, sample_rate, format="FLAC", subtype="PCM_16")
-    audio_b64 = base64.b64encode(buf.getvalue()).decode()
+    audio_b64, samples, pcm16_sha256 = _encode_flac_b64(wav, sample_rate)
     if len(audio_b64) > MAX_OUTPUT_B64:
         return {"error": "[output_too_large] slice result exceeds 7 MB base64"}
 
@@ -472,10 +639,10 @@ def handler(job):
         "audio_b64": audio_b64,
         "format": "flac",
         "sample_rate": sample_rate,
-        "samples": int(len(pcm16)),
-        "duration_s": round(len(pcm16) / float(sample_rate), 2),
+        "samples": samples,
+        "duration_s": round(samples / float(sample_rate), 2),
         "gpu_seconds_used": gpu_seconds_used,
-        "pcm16_sha256": hashlib.sha256(pcm16.tobytes()).hexdigest(),
+        "pcm16_sha256": pcm16_sha256,
         "worker_id": os.environ.get("RUNPOD_POD_ID", "local"),
         "gpu_name": _gpu_name(),
         "versions": _versions(),
@@ -490,11 +657,12 @@ def handler(job):
     return out
 
 
-# Load at process start (billed as worker init, not inside a job).
-# VoxCPM.__init__(optimize=True) runs one 10-patch warm-up pass internally,
-# triggering TorchInductor compilation and CUDAGraph capture once before ready.
-load_model()
-_cold_start_s = round(time.perf_counter() - _PROCESS_T0, 2)
-print(f"Worker ready. cold_start_s={_cold_start_s}")
+if __name__ == "__main__":
+    # Load at process start (billed as worker init, not inside a job).
+    # VoxCPM.__init__(optimize=True) runs one 10-patch warm-up pass internally,
+    # triggering TorchInductor compilation and CUDAGraph capture once before ready.
+    load_model()
+    _cold_start_s = round(time.perf_counter() - _PROCESS_T0, 2)
+    print(f"Worker ready. cold_start_s={_cold_start_s}")
 
-runpod.serverless.start({"handler": handler})
+    runpod.serverless.start({"handler": handler})
