@@ -528,7 +528,13 @@ def _handle_synth_batch(inp: dict) -> dict:
             seg_b64, samples, sha = _encode_flac_b64(wav, sr)
             running_b64_bytes += len(seg_b64)
             if len(seg_b64) > MAX_OUTPUT_B64 or running_b64_bytes > (MAX_OUTPUT_B64 - _BATCH_JSON_HEADROOM_BYTES):
-                return {"error": "[output_too_large] batch result exceeds 7 MB base64"}
+                wasted_gpu_s = round(max(0.001, time.perf_counter() - t0), 3)
+                return {
+                    "error": f"[output_too_large] batch result exceeds 7 MB base64 at item {len(results)}",
+                    "gpu_seconds_used": wasted_gpu_s,
+                    "items_completed": len(results),
+                    "worker_id": os.environ.get("RUNPOD_POD_ID", "local"),
+                }
             results.append({
                 "id": item["id"],
                 "segment_index": item["segment_index"],
@@ -564,7 +570,12 @@ def _handle_synth_batch(inp: dict) -> dict:
         out["cold_start_s"] = _cold_start_s
     encoded_json_len = len(json.dumps(out, separators=(",", ":")).encode("utf-8"))
     if encoded_json_len > MAX_OUTPUT_B64:
-        return {"error": "[output_too_large] batch result exceeds 7 MB base64"}
+        return {
+            "error": "[output_too_large] batch result exceeds 7 MB base64",
+            "gpu_seconds_used": round(max(0.001, time.perf_counter() - t0), 3),
+            "items_completed": len(results),
+            "worker_id": os.environ.get("RUNPOD_POD_ID", "local"),
+        }
     if _first_job_pending:
         _first_job_pending = False
     print(
@@ -574,13 +585,102 @@ def _handle_synth_batch(inp: dict) -> dict:
     return out
 
 
+def _handle_warm(inp: dict) -> dict:
+    """Warm worker model, optional voice prompt cache + CUDA graph pass, and hold window."""
+    t_warm0 = time.perf_counter()
+    tts_model = load_model()
+    ref_input = inp.get("reference")
+    use_pt = bool(inp.get("use_prompt_text"))
+    prompt_text = inp.get("prompt_text") or ""
+    try:
+        hold_ms = max(0, min(2000, int(inp.get("warm_hold_ms") or 0)))
+    except (TypeError, ValueError):
+        hold_ms = 0
+
+    warmed_cache = False
+    if isinstance(ref_input, dict) and ref_input.get("b64"):
+        prompt_cache = _resolve_prompt_cache(tts_model, ref_input, use_pt, prompt_text)
+        if prompt_cache is not None:
+            with torch.inference_mode():
+                tts_model.tts_model.generate_with_prompt_cache(
+                    target_text="မင်္ဂလာပါ။ ",
+                    prompt_cache=prompt_cache,
+                    min_len=2,
+                    max_len=16,
+                    inference_timesteps=10,
+                    cfg_value=2.0,
+                    retry_badcase=False,
+                    retry_badcase_max_times=0,
+                    retry_badcase_ratio_threshold=6.0,
+                    seed=1,
+                )
+            warmed_cache = True
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    if hold_ms > 0:
+        rem_s = (hold_ms / 1000.0) - (time.perf_counter() - t_warm0)
+        if rem_s > 0:
+            time.sleep(rem_s)
+
+    return {
+        "ok": True,
+        "warmed_prompt_cache": warmed_cache,
+        "worker_id": os.environ.get("RUNPOD_POD_ID", "local"),
+        "gpu_name": _gpu_name(),
+        "versions": _versions(),
+    }
+
+
+def _warmup_startup(tts_model) -> None:
+    """Compile and warm generate_with_prompt_cache at worker boot (outside job billing)."""
+    import wave
+
+    tmp_dir = tempfile.mkdtemp(prefix="vcp_boot_warm_")
+    try:
+        warm_wav = os.path.join(tmp_dir, "boot_warm.wav")
+        sr = 16000
+        n = int(0.25 * sr)
+        pcm = (np.sin(np.linspace(0.0, 20.0, n)) * 6000.0).astype("<i2")
+        with wave.open(warm_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        with torch.inference_mode():
+            boot_cache = tts_model.tts_model.build_prompt_cache(
+                prompt_text=None,
+                prompt_wav_path=None,
+                reference_wav_path=warm_wav,
+            )
+            tts_model.tts_model.generate_with_prompt_cache(
+                target_text="မင်္ဂလာပါ။ ",
+                prompt_cache=boot_cache,
+                min_len=2,
+                max_len=16,
+                inference_timesteps=10,
+                cfg_value=2.0,
+                retry_badcase=False,
+                retry_badcase_max_times=0,
+                retry_badcase_ratio_threshold=6.0,
+                seed=1,
+            )
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def handler(job):
     global _first_job_pending
     inp = job.get("input") or {}
     op = inp.get("op") or "synth"
 
     if op == "warm":
-        return {"ok": True, "gpu_name": _gpu_name(), "versions": _versions()}
+        try:
+            return _handle_warm(inp)
+        except Exception as exc:  # noqa: BLE001
+            return _map_synth_exception(exc)
 
     if op == "synth_batch":
         return _handle_synth_batch(inp)
@@ -632,7 +732,11 @@ def handler(job):
 
     audio_b64, samples, pcm16_sha256 = _encode_flac_b64(wav, sample_rate)
     if len(audio_b64) > MAX_OUTPUT_B64:
-        return {"error": "[output_too_large] slice result exceeds 7 MB base64"}
+        return {
+            "error": "[output_too_large] slice result exceeds 7 MB base64",
+            "gpu_seconds_used": round(max(0.001, gpu_seconds_used or (time.perf_counter() - t0)), 3),
+            "worker_id": os.environ.get("RUNPOD_POD_ID", "local"),
+        }
 
     out = {
         "ok": True,
@@ -659,9 +763,10 @@ def handler(job):
 
 if __name__ == "__main__":
     # Load at process start (billed as worker init, not inside a job).
-    # VoxCPM.__init__(optimize=True) runs one 10-patch warm-up pass internally,
-    # triggering TorchInductor compilation and CUDAGraph capture once before ready.
-    load_model()
+    # VoxCPM.__init__(optimize=True) runs one 10-patch warm-up pass internally;
+    # _warmup_startup also warms build_prompt_cache + generate_with_prompt_cache.
+    _boot_model = load_model()
+    _warmup_startup(_boot_model)
     _cold_start_s = round(time.perf_counter() - _PROCESS_T0, 2)
     print(f"Worker ready. cold_start_s={_cold_start_s}")
 
