@@ -585,6 +585,26 @@ def _handle_synth_batch(inp: dict) -> dict:
     return out
 
 
+# Dummy-generation config shared by the `warm` op and the boot warmup.
+#
+# voxcpm's `_generate_with_prompt_cache` runs its decode loop as
+#     while retry_badcase_times < retry_badcase_max_times: ...
+# and `latent_pred` is only bound inside that loop, so despite its name
+# `retry_badcase_max_times` is the total number of ATTEMPTS: 0 means zero
+# generation steps and an UnboundLocalError at `audio_vae.decode(latent_pred)`.
+# With retry_badcase=False the loop `break`s after the first attempt, so 1 gives
+# exactly one real generation and no retries. Never set this below 1.
+_WARM_GEN_KWARGS: dict = {
+    "min_len": 2,
+    "max_len": 16,
+    "inference_timesteps": 10,
+    "cfg_value": 2.0,
+    "retry_badcase": False,
+    "retry_badcase_max_times": 1,
+    "retry_badcase_ratio_threshold": 6.0,
+}
+
+
 def _handle_warm(inp: dict) -> dict:
     """Warm worker model, optional voice prompt cache + CUDA graph pass, and hold window."""
     t_warm0 = time.perf_counter()
@@ -605,14 +625,8 @@ def _handle_warm(inp: dict) -> dict:
                 tts_model.tts_model.generate_with_prompt_cache(
                     target_text="မင်္ဂလာပါ။ ",
                     prompt_cache=prompt_cache,
-                    min_len=2,
-                    max_len=16,
-                    inference_timesteps=10,
-                    cfg_value=2.0,
-                    retry_badcase=False,
-                    retry_badcase_max_times=0,
-                    retry_badcase_ratio_threshold=6.0,
                     seed=1,
+                    **_WARM_GEN_KWARGS,
                 )
             warmed_cache = True
             if torch.cuda.is_available():
@@ -656,14 +670,8 @@ def _warmup_startup(tts_model) -> None:
             tts_model.tts_model.generate_with_prompt_cache(
                 target_text="မင်္ဂလာပါ။ ",
                 prompt_cache=boot_cache,
-                min_len=2,
-                max_len=16,
-                inference_timesteps=10,
-                cfg_value=2.0,
-                retry_badcase=False,
-                retry_badcase_max_times=0,
-                retry_badcase_ratio_threshold=6.0,
                 seed=1,
+                **_WARM_GEN_KWARGS,
             )
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
